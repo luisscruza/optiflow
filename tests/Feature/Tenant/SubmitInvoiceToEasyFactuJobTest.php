@@ -28,7 +28,7 @@ function createSubmitInvoiceWorkspace(): Workspace
 
 function createElectronicInvoice(Workspace $workspace): Invoice
 {
-    $contact = Contact::factory()->customer()->forWorkspace($workspace)->create();
+    $contact = Contact::factory()->customer()->create();
     $documentSubtype = DocumentSubtype::factory()->create([
         'type' => DocumentType::Invoice,
         'prefix' => 'E31',
@@ -51,7 +51,7 @@ test('it updates invoice metadata when the queued easyfactu submission succeeds'
     $workspace = createSubmitInvoiceWorkspace();
 
     Http::fake([
-        'https://api.easyfactu.test/v1/invoices/ef_inv_1/submit' => Http::response([
+        'https://api.easyfactu.test/api/v1/invoices/ef_inv_1/submit' => Http::response([
             'invoice' => [
                 'status' => 'submitted',
                 'dgii_status' => 'pending',
@@ -113,7 +113,7 @@ test('it does not retry validation or business errors from easyfactu', function 
     $workspace = createSubmitInvoiceWorkspace();
 
     Http::fake([
-        'https://api.easyfactu.test/v1/invoices/ef_inv_1/submit' => Http::response([
+        'https://api.easyfactu.test/api/v1/invoices/ef_inv_1/submit' => Http::response([
             'message' => 'Factura inválida.',
             'errors' => ['invoice' => ['Factura inválida.']],
         ], 422),
@@ -134,7 +134,7 @@ test('it restores the invoice to draft when easyfactu returns an error status in
     $workspace = createSubmitInvoiceWorkspace();
 
     Http::fake([
-        'https://api.easyfactu.test/v1/invoices/ef_inv_1/submit' => Http::response([
+        'https://api.easyfactu.test/api/v1/invoices/ef_inv_1/submit' => Http::response([
             'invoice' => [
                 'status' => 'error',
                 'dgii_status' => 'Summary submission failed but DGII already has a final status: Aceptado',
@@ -153,4 +153,71 @@ test('it restores the invoice to draft when easyfactu returns an error status in
     expect($invoice->status)->toBe(InvoiceStatus::Draft)
         ->and($invoice->dgii_status)->toBe('Summary submission failed but DGII already has a final status: Aceptado')
         ->and($invoice->encf)->toBe('E320000000008');
+});
+
+function fakeSubmitConflictWithStatus(array $statusInvoice): void
+{
+    Http::fake([
+        'https://api.easyfactu.test/api/v1/invoices/ef_inv_1/submit' => Http::response([
+            'error' => 'Conflict',
+            'message' => 'Este documento ya fue aceptado por la DGII y no se puede reenviar.',
+        ], 409),
+        'https://api.easyfactu.test/api/v1/invoices/ef_inv_1/status' => Http::response([
+            'invoice' => $statusInvoice,
+        ], 200),
+    ]);
+}
+
+test('it takes the stored easyfactu status when a retry hits an already accepted document', function (): void {
+    $workspace = createSubmitInvoiceWorkspace();
+
+    fakeSubmitConflictWithStatus([
+        'status' => 'accepted',
+        'dgii_status' => 'Aceptado',
+        'qr_code_url' => 'https://fc.dgii.gov.do/ecf/consultatimbrefc?encf=E320000000370&codigoseguridad=FHQv1z',
+        'encf' => 'E320000000370',
+    ]);
+
+    $invoice = createElectronicInvoice($workspace);
+
+    (new SubmitInvoiceToEasyFactuJob($invoice->id))->handle(app(EasyFactuService::class));
+
+    $invoice = $invoice->fresh();
+
+    expect($invoice->status)->toBe(InvoiceStatus::PendingPayment)
+        ->and($invoice->dgii_status)->toBe('Aceptado')
+        ->and($invoice->encf)->toBe('E320000000370')
+        ->and($invoice->dgii_qr_code_url)->toContain('codigoseguridad=FHQv1z');
+});
+
+test('it marks the invoice rejected when the conflicting document was rejected by dgii', function (): void {
+    $workspace = createSubmitInvoiceWorkspace();
+
+    fakeSubmitConflictWithStatus([
+        'status' => 'rejected',
+        'dgii_status' => 'Rechazado',
+    ]);
+
+    $invoice = createElectronicInvoice($workspace);
+
+    (new SubmitInvoiceToEasyFactuJob($invoice->id))->handle(app(EasyFactuService::class));
+
+    expect($invoice->fresh()->status)->toBe(InvoiceStatus::DgiiRejected);
+});
+
+test('it retries instead of resetting to draft while another submission is still in flight', function (): void {
+    $workspace = createSubmitInvoiceWorkspace();
+
+    fakeSubmitConflictWithStatus([
+        'status' => 'draft',
+        'dgii_status' => null,
+    ]);
+
+    $invoice = createElectronicInvoice($workspace);
+
+    expect(fn () => (new SubmitInvoiceToEasyFactuJob($invoice->id))->handle(app(EasyFactuService::class)))
+        ->toThrow(EasyFactuException::class);
+
+    expect($invoice->fresh()->status)->toBe(InvoiceStatus::Submitted)
+        ->and($invoice->fresh()->dgii_status)->toBe('Pendiente de envío a DGII');
 });

@@ -61,6 +61,12 @@ final class SubmitInvoiceToEasyFactuJob implements ShouldQueue
                 'errors' => $exception->errors,
             ]);
 
+            if ($exception->getCode() === 409) {
+                $this->syncAfterConflict($invoice, $easyFactu, $exception);
+
+                return;
+            }
+
             if ($this->shouldRetry($exception)) {
                 throw $exception;
             }
@@ -116,6 +122,24 @@ final class SubmitInvoiceToEasyFactuJob implements ShouldQueue
         if ($newStatus === InvoiceStatus::DgiiAccepted) {
             $invoice->update(['status' => InvoiceStatus::PendingPayment]);
         }
+    }
+
+    /**
+     * A 409 means EasyFactu already has this document (often from an earlier attempt
+     * that timed out on our side but went through), so its stored status is the truth.
+     *
+     * @throws EasyFactuException
+     */
+    private function syncAfterConflict(Invoice $invoice, EasyFactuService $easyFactu, EasyFactuException $conflict): void
+    {
+        $response = $easyFactu->getInvoiceStatus($invoice->easyfactu_invoice_id);
+
+        // Still draft means the other submission is mid-flight; retry later to pick up its outcome.
+        if (($response['invoice']['status'] ?? 'draft') === 'draft') {
+            throw $conflict;
+        }
+
+        $this->applySubmissionResponse($invoice, $response);
     }
 
     private function shouldRetry(EasyFactuException $exception): bool
