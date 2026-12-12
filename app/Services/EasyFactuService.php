@@ -231,6 +231,8 @@ final class EasyFactuService
                 $request = $request->retry(
                     [1000, 3000],
                     static fn (Throwable $exception, PendingRequest $pendingRequest): bool => $exception instanceof ConnectionException,
+                    // retry() throws RequestException on 4xx/5xx by default, bypassing parseResponse()'s EasyFactuException.
+                    throw: false,
                 );
             }
 
